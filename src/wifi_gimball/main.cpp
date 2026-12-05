@@ -24,9 +24,9 @@ bool      clientConnected = false;
 // ============================================================================
 constexpr int PIN_I2C_SDA = 13;
 constexpr int PIN_I2C_SCL = 14;
-constexpr int PIN_SERVO_YAW = 15;
-constexpr int PIN_SERVO_PITCH = 12;
-constexpr int PIN_SERVO_ROLL  = 2;
+constexpr int PIN_SERVO_ROLL = 12;
+constexpr int PIN_SERVO_PITCH = 15;
+constexpr int PIN_SERVO_YAW  = 2;
 
 constexpr uint8_t MPU6050_ADDR    = 0x68;
 constexpr float ACCEL_SENSITIVITY = 1.0f / 16384.0f;
@@ -41,6 +41,17 @@ int lastPitchDeg = 90;
 int lastRollDeg  = 90;
 
 bool sensorReady = false;
+
+constexpr int SERVO_MIN_US  = 500;
+constexpr int SERVO_MAX_US  = 2400;
+constexpr float SERVO_MIN_DEG = 10.0f;
+constexpr float SERVO_MAX_DEG = 170.0f;
+
+void writeServoDeg(Servo &servo, float deg) {
+  float clamped = constrain(deg, SERVO_MIN_DEG, SERVO_MAX_DEG);
+  int pulseUs = (int)roundf(SERVO_MIN_US + (clamped / 180.0f) * (SERVO_MAX_US - SERVO_MIN_US));
+  servo.writeMicroseconds(pulseUs);
+}
 
 void writeReg(uint8_t reg, uint8_t val) {
   Wire.beginTransmission(MPU6050_ADDR);
@@ -65,28 +76,38 @@ bool initMPU6050() {
   return true;
 }
 
-bool readGravityVector(float &gx, float &gy, float &gz) {
+// Registers 0x1B = GYRO_CONFIG (0x00 -> +/- 250 deg/s, 131.0 LSB/(deg/s))
+constexpr float GYRO_SENSITIVITY = 1.0f / 131.0f;
+
+bool readIMU(float &gx, float &gy, float &gz, float &wx, float &wy, float &wz) {
   Wire.beginTransmission(MPU6050_ADDR);
-  Wire.write(0x3B);
+  Wire.write(0x3B); // Start at ACCEL_XOUT_H
   if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom(MPU6050_ADDR, (uint8_t)6) != 6) return false;
+  if (Wire.requestFrom(MPU6050_ADDR, (uint8_t)14) != 14) return false;
 
   int16_t rawAx = (int16_t)((Wire.read() << 8) | Wire.read());
   int16_t rawAy = (int16_t)((Wire.read() << 8) | Wire.read());
   int16_t rawAz = (int16_t)((Wire.read() << 8) | Wire.read());
+  Wire.read(); Wire.read(); // Skip 2 temperature bytes (0x41-0x42)
+  int16_t rawWx = (int16_t)((Wire.read() << 8) | Wire.read());
+  int16_t rawWy = (int16_t)((Wire.read() << 8) | Wire.read());
+  int16_t rawWz = (int16_t)((Wire.read() << 8) | Wire.read());
 
   float ax = rawAx * ACCEL_SENSITIVITY;
   float ay = rawAy * ACCEL_SENSITIVITY;
   float az = rawAz * ACCEL_SENSITIVITY;
-
   float mag = sqrtf(ax * ax + ay * ay + az * az);
-  if (mag > 0.001f) {
-    gx = ax / mag;
-    gy = ay / mag;
-    gz = az / mag;
-    return true;
-  }
-  return false;
+  if (mag <= 0.001f) return false;
+
+  gx = ax / mag;
+  gy = ay / mag;
+  gz = az / mag;
+
+  // Angular rates in deg/s
+  wx = rawWx * GYRO_SENSITIVITY;
+  wy = rawWy * GYRO_SENSITIVITY;
+  wz = rawWz * GYRO_SENSITIVITY;
+  return true;
 }
 
 void setup() {
@@ -100,21 +121,21 @@ void setup() {
   Serial.println(WiFi.softAPIP());
 
   // Allocate distinct PWM timers and pre-load 90 deg neutral before attaching
-  ESP32PWM::allocateTimer(0);
-  ESP32PWM::allocateTimer(1);
-  ESP32PWM::allocateTimer(2);
+  // ESP32PWM::allocateTimer(0);
+  // ESP32PWM::allocateTimer(1);
+  // ESP32PWM::allocateTimer(2);
 
   yawServo.setPeriodHertz(50);
-  yawServo.write(lastYawDeg);
+  writeServoDeg(yawServo, lastYawDeg);
   yawServo.attach(PIN_SERVO_YAW, 500, 2400);
 
   pitchServo.setPeriodHertz(50);
-  pitchServo.write(lastPitchDeg);
+  writeServoDeg(pitchServo, lastPitchDeg);
   pitchServo.attach(PIN_SERVO_PITCH, 500, 2400);
 
-  yawServo.setPeriodHertz(50);
-  yawServo.write(lastRollDeg);
-  yawServo.attach(PIN_SERVO_ROLL, 500, 2400);
+  rollServo.setPeriodHertz(50);
+  writeServoDeg(rollServo, lastRollDeg);
+  rollServo.attach(PIN_SERVO_ROLL, 500, 2400);
 
   sensorReady = initMPU6050();
   if (!sensorReady) {
@@ -128,8 +149,12 @@ void loop() {
   unsigned long nowMicros = micros();
 
   // 1. Receive and parse joint command from Python
-  int packetSize = udp.parsePacket();
-  if (packetSize > 0) {
+  // Drain all queued UDP packets and apply only the newest command
+  int packetSize = 0;
+  bool gotNewCmd = false;
+  float cmdYaw = 0.0f, cmdPitch = 0.0f, cmdRoll = 0.0f;
+
+  while ((packetSize = udp.parsePacket()) > 0) {
     pcIP = udp.remoteIP();
     pcPort = udp.remotePort();
     clientConnected = true;
@@ -137,10 +162,35 @@ void loop() {
     int len = udp.read(rxBuffer, sizeof(rxBuffer) - 1);
     if (len > 0) {
       rxBuffer[len] = '\0';
-      float cmdRoll = 90.0f;
-      if (sscanf(rxBuffer, "%f", &cmdRoll) == 1) {
-        lastCmdDeg = constrain((int)roundf(cmdRoll), 10, 170);
-        yawServo.write(lastCmdDeg);
+      float y, p, r;
+
+      // Only update joint targets if all 3 angles parse cleanly;
+      // otherwise lastYawDeg, lastPitchDeg, and lastRollDeg remain unchanged.
+      if (sscanf(rxBuffer, "%f,%f,%f", &y, &p, &r) == 3) {
+        cmdYaw = y;
+        cmdPitch = p;
+        cmdRoll = r;
+        gotNewCmd = true;
+
+      }
+    }
+
+    if (gotNewCmd) {
+      float newYaw   = constrain(cmdYaw,   SERVO_MIN_DEG, SERVO_MAX_DEG);
+      float newPitch = constrain(cmdPitch, SERVO_MIN_DEG, SERVO_MAX_DEG);
+      float newRoll  = constrain(cmdRoll,  SERVO_MIN_DEG, SERVO_MAX_DEG);
+
+      if (fabsf(newYaw - lastYawDeg) > 0.05f) {
+        lastYawDeg = newYaw;
+        writeServoDeg(yawServo, lastYawDeg);
+      }
+      if (fabsf(newPitch - lastPitchDeg) > 0.05f) {
+        lastPitchDeg = newPitch;
+        writeServoDeg(pitchServo, lastPitchDeg);
+      }
+      if (fabsf(newRoll - lastRollDeg) > 0.05f) {
+        lastRollDeg = newRoll;
+        writeServoDeg(rollServo, lastRollDeg);
       }
     }
   }
@@ -148,14 +198,14 @@ void loop() {
   // 2. Stream gravity vector + last parsed command back to Python at 100 Hz
   if (clientConnected && (nowMicros - lastTxMicros >= 10000)) {
     lastTxMicros = nowMicros;
-    float gx, gy, gz;
+    float gx, gy, gz, wx, wy, wz;
 
     udp.beginPacket(pcIP, pcPort);
     if (!sensorReady) {
       sensorReady = initMPU6050();
       udp.print("ERR_INIT");
-    } else if (readGravityVector(gx, gy, gz)) {
-      udp.printf("%.4f,%.4f,%.4f,%d", gx, gy, gz, lastCmdDeg);
+    } else if (readIMU(gx, gy, gz, wx, wy, wz)) {
+      udp.printf("%.4f,%.4f,%.4f,%.2f,%.2f,%.2f", gx, gy, gz, wx, wy, wz);
     } else {
       sensorReady = false;
       udp.print("ERR_I2C");
